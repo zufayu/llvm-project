@@ -701,16 +701,7 @@ static Value *promoteAllocaUserToVector(Instruction *Inst, const DataLayout &DL,
     TypeSize AccessSize = DL.getTypeStoreSize(AccessTy);
     if (Constant *CI = dyn_cast<Constant>(Index)) {
       if (CI->isNullValue() && AccessSize == VecStoreSize) {
-        Value *Result =
-            Builder.CreateBitPreservingCastChain(DL, Val, AA.Vector.Ty);
-        // If Result is a load from this alloca, it will later be RAUW'd and
-        // deleted. The SSAUpdater holds a raw Value* that RAUW doesn't update,
-        // leaving a dangling pointer. Wrap in a freeze to create a fresh value
-        // the SSAUpdater can safely hold; the freeze's operand is a proper IR
-        // use that RAUW does update.
-        if (isa<LoadInst>(Result))
-          Result = Builder.CreateFreeze(Result);
-        return Result;
+        return Builder.CreateBitPreservingCastChain(DL, Val, AA.Vector.Ty);
       }
     }
 
@@ -1144,6 +1135,7 @@ void AMDGPUPromoteAllocaImpl::promoteAllocaToVector(AllocaAnalysis &AA) {
   // Insert a placeholder whenever we need the vector value at the top of a
   // basic block.
   SmallSetVector<Instruction *, 8> Placeholders;
+  SmallVector<FreezeInst *, 4> ForwardedLoads;
   forEachWorkListItem(AA.Vector.Worklist, [&](Instruction *I) {
     BasicBlock *BB = I->getParent();
     auto GetCurVal = [&]() -> Value * {
@@ -1164,6 +1156,17 @@ void AMDGPUPromoteAllocaImpl::promoteAllocaToVector(AllocaAnalysis &AA) {
 
     Value *Result = promoteAllocaUserToVector(I, DL, AA, VecStoreSize,
                                               ElementSize, GetCurVal);
+    // A full-vector store may forward a load (possibly from this alloca, which
+    // will be RAUW'd and deleted later). SSAUpdater holds raw Value*s that RAUW
+    // does not update, so hand it a temporary freeze instead: its operand is a
+    // proper IR use that RAUW does update. The freeze is removed again once
+    // SSAUpdater is no longer needed, so it does not pessimize later passes.
+    if (isa_and_nonnull<LoadInst>(Result)) {
+      auto *LI = cast<LoadInst>(Result);
+      Result = new FreezeInst(LI, LI->getName() + ".promotealloca.fwd",
+                              I->getIterator());
+      ForwardedLoads.push_back(cast<FreezeInst>(Result));
+    }
     // If the returned result is a placeholder, it means the instruction does
     // not really modify the alloca. So no need to make it being available value
     // to SSAUpdater.
@@ -1180,6 +1183,13 @@ void AMDGPUPromoteAllocaImpl::promoteAllocaToVector(AllocaAnalysis &AA) {
     Placeholder->replaceAllUsesWith(
         Updater.GetValueInMiddleOfBlock(Placeholder->getParent()));
     Placeholder->eraseFromParent();
+  }
+
+  // SSAUpdater is done; drop the temporary freezes of forwarded loads. Their
+  // operands have been updated by RAUW if they were loads from this alloca.
+  for (FreezeInst *FI : ForwardedLoads) {
+    FI->replaceAllUsesWith(FI->getOperand(0));
+    FI->eraseFromParent();
   }
 
   // Delete all instructions.
