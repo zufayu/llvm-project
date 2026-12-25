@@ -2306,7 +2306,12 @@ bool VectorCombine::scalarizeLoadExtract(LoadInst *LI, VectorType *VecTy,
 
   if (ScalarizedCost > OriginalCost)
     return false;
-  if (ScalarizedCost == OriginalCost && !LI->hasOneUse())
+  // At equal cost, narrowing a single-use load is only a win if the element
+  // type is legal. Otherwise the target has to widen the narrow load again
+  // (e.g. i8 on AMDGPU), and the original wide load plus a bitfield extract
+  // is the better form to keep for later combines.
+  if (ScalarizedCost == OriginalCost &&
+      (!LI->hasOneUse() || !TTI.isTypeLegal(VecTy->getElementType())))
     return false;
 
   // Ensure we add the load back to the worklist BEFORE its users so they can
