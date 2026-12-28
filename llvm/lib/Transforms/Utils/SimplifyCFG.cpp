@@ -38,6 +38,7 @@
 #include "llvm/IR/Constant.h"
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/CycleInfo.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -3602,6 +3603,17 @@ static bool reachesUncontrolledConvergentCallBeforeBlock(BasicBlock *From,
   return false;
 }
 
+/// Return true if \p BB is an entry of some cycle, i.e. the header of a
+/// reducible cycle or one of the entries of an irreducible cycle.
+static bool isCycleEntry(BasicBlock *BB) {
+  CycleInfo CI;
+  CI.compute(*BB->getParent());
+  for (CycleRef C = CI.getCycle(BB); C; C = CI.getParentCycle(C))
+    if (CI.isEntry(C, BB))
+      return true;
+  return false;
+}
+
 /// If we have a conditional branch on something for which we know the constant
 /// value in predecessors (e.g. a phi node in the current block), thread edges
 /// from the predecessor to their ultimate destination.
@@ -3657,6 +3669,7 @@ static std::optional<bool> foldCondBranchOnValueKnownInPredecessorImpl(
     if (!findReaching(UseBB, BB, ReachesNonLocalUseBlocks))
       return false;
 
+  std::optional<bool> BBIsCycleEntry;
   for (const auto &Pair : KnownValues) {
     ConstantInt *CB = Pair.first;
     ArrayRef<BasicBlock *> PredBBs = Pair.second.getArrayRef();
@@ -3684,10 +3697,18 @@ static std::optional<bool> foldCondBranchOnValueKnownInPredecessorImpl(
     // Threading through a branch can bypass a reconvergence point. If the
     // destination can execute an uncontrolled convergent operation before
     // returning to this block, this may change the dynamic instance of that
-    // operation.
+    // operation. That requires a change of the cycle hierarchy, which can only
+    // happen if BB is a cycle entry. Otherwise, every predecessor in PredBBs
+    // lies in every cycle that contains BB, the new edge enters only cycles
+    // that BB -> RealDest already entered at RealDest, and threading at most
+    // moves an exit of BB's cycles; cycle headers and nesting are unchanged.
     if (TTI.hasBranchDivergence(BB->getParent()) &&
-        reachesUncontrolledConvergentCallBeforeBlock(RealDest, BB))
-      continue;
+        reachesUncontrolledConvergentCallBeforeBlock(RealDest, BB)) {
+      if (!BBIsCycleEntry)
+        BBIsCycleEntry = isCycleEntry(BB);
+      if (*BBIsCycleEntry)
+        continue;
+    }
 
     LLVM_DEBUG({
       dbgs() << "Condition " << *Cond << " in " << BB->getName()

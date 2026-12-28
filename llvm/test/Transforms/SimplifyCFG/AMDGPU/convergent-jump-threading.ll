@@ -3,6 +3,7 @@
 
 declare void @barrier() convergent
 declare void @plain()
+declare i32 @tid() convergent
 
 define void @preserve_loop_header_branch(i1 %cond, ptr %ptr) convergent {
 ; CHECK-LABEL: define void @preserve_loop_header_branch(
@@ -139,5 +140,73 @@ loop.latch:
 
 exit:
   call void @barrier() convergent
+  ret void
+}
+
+; The known-false edge into %inner.merge leaves the inner loop. %inner.merge is
+; not a cycle entry, so threading it to %outer.latch does not change the cycle
+; hierarchy, even though convergent calls are reachable from %outer.latch on a
+; path back to %inner.merge through the outer loop.
+define void @thread_inner_loop_exit_with_convergent_outer_loop(i32 %n, ptr %ptr) convergent {
+; CHECK-LABEL: define void @thread_inner_loop_exit_with_convergent_outer_loop(
+; CHECK-SAME: i32 [[N:%.*]], ptr [[PTR:%.*]]) #[[ATTR0]] {
+; CHECK-NEXT:  [[ENTRY:.*]]:
+; CHECK-NEXT:    br label %[[OUTER_HEADER:.*]]
+; CHECK:       [[OUTER_HEADER]]:
+; CHECK-NEXT:    [[I:%.*]] = phi i32 [ 0, %[[ENTRY]] ], [ [[I_NEXT:%.*]], %[[OUTER_LATCH:.*]] ]
+; CHECK-NEXT:    br label %[[INNER_HEADER:.*]]
+; CHECK:       [[INNER_HEADER]]:
+; CHECK-NEXT:    [[J:%.*]] = phi i32 [ 0, %[[OUTER_HEADER]] ], [ [[J_NEXT:%.*]], %[[INNER_THEN:.*]] ]
+; CHECK-NEXT:    [[TID:%.*]] = call i32 @tid() #[[ATTR0]]
+; CHECK-NEXT:    [[POS:%.*]] = add i32 [[J]], [[TID]]
+; CHECK-NEXT:    [[INBOUNDS:%.*]] = icmp ult i32 [[POS]], [[N]]
+; CHECK-NEXT:    br i1 [[INBOUNDS]], label %[[INNER_THEN]], label %[[OUTER_LATCH]]
+; CHECK:       [[INNER_THEN]]:
+; CHECK-NEXT:    store i32 [[POS]], ptr [[PTR]], align 4
+; CHECK-NEXT:    [[J_NEXT]] = add i32 [[J]], 1
+; CHECK-NEXT:    [[INNER_CMP:%.*]] = icmp ult i32 [[J_NEXT]], 4
+; CHECK-NEXT:    [[OR_COND:%.*]] = and i1 [[INBOUNDS]], [[INNER_CMP]]
+; CHECK-NEXT:    br i1 [[OR_COND]], label %[[INNER_HEADER]], label %[[OUTER_LATCH]]
+; CHECK:       [[OUTER_LATCH]]:
+; CHECK-NEXT:    call void @barrier() #[[ATTR0]]
+; CHECK-NEXT:    [[I_NEXT]] = add i32 [[I]], 1
+; CHECK-NEXT:    [[OUTER_CMP:%.*]] = icmp ult i32 [[I_NEXT]], [[N]]
+; CHECK-NEXT:    br i1 [[OUTER_CMP]], label %[[OUTER_HEADER]], label %[[EXIT:.*]]
+; CHECK:       [[EXIT]]:
+; CHECK-NEXT:    ret void
+;
+entry:
+  br label %outer.header
+
+outer.header:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %outer.latch ]
+  br label %inner.header
+
+inner.header:
+  %j = phi i32 [ 0, %outer.header ], [ %j.next, %inner.latch ]
+  %tid = call i32 @tid() convergent
+  %pos = add i32 %j, %tid
+  %inbounds = icmp ult i32 %pos, %n
+  br i1 %inbounds, label %inner.then, label %inner.merge
+
+inner.then:
+  store i32 %pos, ptr %ptr, align 4
+  br label %inner.merge
+
+inner.merge:
+  br i1 %inbounds, label %inner.latch, label %outer.latch
+
+inner.latch:
+  %j.next = add i32 %j, 1
+  %inner.cmp = icmp ult i32 %j.next, 4
+  br i1 %inner.cmp, label %inner.header, label %outer.latch
+
+outer.latch:
+  call void @barrier() convergent
+  %i.next = add i32 %i, 1
+  %outer.cmp = icmp ult i32 %i.next, %n
+  br i1 %outer.cmp, label %outer.header, label %exit
+
+exit:
   ret void
 }
